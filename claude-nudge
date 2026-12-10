@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# claude-nudge: auto-nudge Claude Code past "No response from API · Retrying in 9m".
+# claude-nudge: keep Claude Code going through API outages.
 #
-# Claude Code backs off for minutes when an API request gets no response, but
-# sending any message wakes it up immediately. No hook fires during that wait,
-# so this runs Claude Code inside tmux, watches the screen, and types a short
-# message for you when the retry banner shows up.
+# Runs Claude Code inside tmux and types "continue" for you when
+#   - the "No response from API · Retrying in 9m" banner is on screen, or
+#   - a turn has failed on an API error (needs hooks/claude-nudge-hook.sh),
+# and keeps retrying every few minutes until the API answers again.
 #
 #   claude-nudge [claude args...]   start Claude Code with a nudger attached
-#   claude-nudge --watch [PANE]     nudge an existing tmux pane (default: current)
+#   claude-nudge --watch [PANE]     nudge an existing tmux pane (banner only)
 #   claude-nudge --help
 set -u
 
 PATTERN="${CLAUDE_NUDGE_PATTERN:-No response from API|Retrying in [0-9]+ ?[smh]}"
 TEXT="${CLAUDE_NUDGE_TEXT:-continue}"
-INTERVAL="${CLAUDE_NUDGE_INTERVAL:-5}"   # seconds between screen checks
-COOLDOWN="${CLAUDE_NUDGE_COOLDOWN:-30}"  # seconds between nudges while the banner stays up
-MAX="${CLAUDE_NUDGE_MAX:-5}"             # nudges per episode; re-arms once the banner clears
-LINES="${CLAUDE_NUDGE_LINES:-15}"        # only look at the bottom N non-blank lines
+INTERVAL="${CLAUDE_NUDGE_INTERVAL:-5}"     # seconds between screen checks
+COOLDOWN="${CLAUDE_NUDGE_COOLDOWN:-30}"    # seconds between the first quick nudges
+QUICK="${CLAUDE_NUDGE_QUICK:-5}"           # quick nudges per outage before slowing down
+RETRY="${CLAUDE_NUDGE_RETRY:-300}"         # then (and after a failed turn) every 5 min
+RATE_RETRY="${CLAUDE_NUDGE_RATE_RETRY:-900}"  # after a usage-limit failure, every 15 min
+GIVE_UP="${CLAUDE_NUDGE_GIVE_UP:-43200}"   # stop after 12 h of one outage
+LINES="${CLAUDE_NUDGE_LINES:-15}"          # only look at the bottom N non-blank lines
 CLAUDE_BIN="${CLAUDE_NUDGE_CLAUDE:-claude}"
 LOG="${CLAUDE_NUDGE_LOG:-${TMPDIR:-/tmp}/claude-nudge.log}"
 
@@ -31,25 +34,50 @@ banner_visible() {
     grep -v '^[[:space:]]*$' | tail -n "$LINES" | grep -Eq "$PATTERN"
 }
 
-# watch PANE [PID]: nudge PANE until it closes (or PID exits, if given).
+nudge() {
+  tmux send-keys -t "$1" -l "$TEXT"
+  tmux send-keys -t "$1" Enter
+}
+
+# watch PANE [PID] [STATE_FILE]: nudge PANE until it closes (or PID exits).
+# STATE_FILE exists while the last turn has failed on an API error; the hook
+# writes "<error> <unix time>" into it and removes it when a prompt is sent.
 watch() {
-  local pane=$1 pid=${2:-} last=0 count=0 now
+  local pane=$1 pid=${2:-} state=${3:-}
+  local last=0 count=0 since=0 now wait ready ref reason err failed_at
   log "watching pane $pane${pid:+ (claude pid $pid)}"
   while pane_alive "$pane"; do
     if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then break; fi
+    now=$(date +%s)
+    reason=""
     if banner_visible "$pane"; then
-      now=$(date +%s)
-      if [ "$count" -lt "$MAX" ] && [ $((now - last)) -ge "$COOLDOWN" ]; then
-        tmux send-keys -t "$pane" -l "$TEXT"
-        tmux send-keys -t "$pane" Enter
+      reason="retry banner"
+      if [ "$count" -lt "$QUICK" ]; then wait=$COOLDOWN; else wait=$RETRY; fi
+      ready=$((now - last >= wait))
+    elif [ -n "$state" ] && [ -f "$state" ]; then
+      read -r err failed_at <"$state" 2>/dev/null
+      reason="turn failed (${err:-unknown})"
+      if [ "${err:-}" = rate_limit ]; then wait=$RATE_RETRY; else wait=$RETRY; fi
+      # Claude Code has just spent minutes retrying, so wait a full interval
+      # from the failure (or from our last nudge) before trying again.
+      ref=${failed_at:-0}; [ "$last" -gt "$ref" ] && ref=$last
+      ready=$((now - ref >= wait))
+    fi
+
+    if [ -n "$reason" ]; then
+      [ "$since" -eq 0 ] && since=$now
+      if [ "$count" -ge 0 ] && [ $((now - since)) -ge "$GIVE_UP" ]; then
+        log "outage longer than ${GIVE_UP}s, giving up until it clears"
+        count=-1
+      elif [ "$count" -ge 0 ] && [ "$ready" -eq 1 ]; then
+        nudge "$pane"
         last=$now
         count=$((count + 1))
-        log "retry banner seen, nudged ($count/$MAX)"
-        [ "$count" -eq "$MAX" ] && log "giving up until the banner clears"
+        log "$reason, nudged (#$count)"
       fi
-    elif [ "$count" -gt 0 ]; then
-      log "banner cleared"
-      count=0
+    elif [ "$since" -ne 0 ]; then
+      log "recovered after $((now - since))s"
+      count=0 since=0
     fi
     sleep "$INTERVAL"
   done
@@ -74,6 +102,10 @@ if [ -z "${TMUX:-}" ]; then
 fi
 
 # Inside tmux: start the watcher for this pane, then become Claude Code.
-# exec keeps our PID, so the watcher stops when Claude Code exits.
-watch "$TMUX_PANE" $$ </dev/null >/dev/null 2>&1 &
+# exec keeps our PID, so the watcher stops when Claude Code exits. The hook
+# finds the state file through the inherited CLAUDE_NUDGE_STATE variable.
+export CLAUDE_NUDGE_STATE="${TMPDIR:-/tmp}/claude-nudge-$$.failed"
+rm -f "$CLAUDE_NUDGE_STATE"
+( watch "$TMUX_PANE" $$ "$CLAUDE_NUDGE_STATE"; rm -f "$CLAUDE_NUDGE_STATE" ) \
+  </dev/null >/dev/null 2>&1 &
 exec "$CLAUDE_BIN" "$@"
