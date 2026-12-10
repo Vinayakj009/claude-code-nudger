@@ -25,7 +25,7 @@ LOG="${CLAUDE_NUDGE_LOG:-${TMPDIR:-/tmp}/claude-nudge.log}"
 
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"; }
 
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
 
 pane_alive() { tmux display-message -p -t "$1" '#{pane_id}' >/dev/null 2>&1; }
 
