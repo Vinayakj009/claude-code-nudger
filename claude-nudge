@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# claude-nudge: auto-nudge Claude Code past "No response from API · Retrying in 9m".
+#
+# Claude Code backs off for minutes when an API request gets no response, but
+# sending any message wakes it up immediately. No hook fires during that wait,
+# so this runs Claude Code inside tmux, watches the screen, and types a short
+# message for you when the retry banner shows up.
+#
+#   claude-nudge [claude args...]   start Claude Code with a nudger attached
+#   claude-nudge --watch [PANE]     nudge an existing tmux pane (default: current)
+#   claude-nudge --help
+set -u
+
+PATTERN="${CLAUDE_NUDGE_PATTERN:-No response from API|Retrying in [0-9]+ ?[smh]}"
+TEXT="${CLAUDE_NUDGE_TEXT:-continue}"
+INTERVAL="${CLAUDE_NUDGE_INTERVAL:-5}"   # seconds between screen checks
+COOLDOWN="${CLAUDE_NUDGE_COOLDOWN:-30}"  # seconds between nudges while the banner stays up
+MAX="${CLAUDE_NUDGE_MAX:-5}"             # nudges per episode; re-arms once the banner clears
+LINES="${CLAUDE_NUDGE_LINES:-15}"        # only look at the bottom N non-blank lines
+CLAUDE_BIN="${CLAUDE_NUDGE_CLAUDE:-claude}"
+LOG="${CLAUDE_NUDGE_LOG:-${TMPDIR:-/tmp}/claude-nudge.log}"
+
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"; }
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+
+pane_alive() { tmux display-message -p -t "$1" '#{pane_id}' >/dev/null 2>&1; }
+
+banner_visible() {
+  tmux capture-pane -p -t "$1" 2>/dev/null |
+    grep -v '^[[:space:]]*$' | tail -n "$LINES" | grep -Eq "$PATTERN"
+}
+
+# watch PANE [PID]: nudge PANE until it closes (or PID exits, if given).
+watch() {
+  local pane=$1 pid=${2:-} last=0 count=0 now
+  log "watching pane $pane${pid:+ (claude pid $pid)}"
+  while pane_alive "$pane"; do
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then break; fi
+    if banner_visible "$pane"; then
+      now=$(date +%s)
+      if [ "$count" -lt "$MAX" ] && [ $((now - last)) -ge "$COOLDOWN" ]; then
+        tmux send-keys -t "$pane" -l "$TEXT"
+        tmux send-keys -t "$pane" Enter
+        last=$now
+        count=$((count + 1))
+        log "retry banner seen, nudged ($count/$MAX)"
+        [ "$count" -eq "$MAX" ] && log "giving up until the banner clears"
+      fi
+    elif [ "$count" -gt 0 ]; then
+      log "banner cleared"
+      count=0
+    fi
+    sleep "$INTERVAL"
+  done
+  log "stopped watching pane $pane"
+}
+
+command -v tmux >/dev/null || { echo "claude-nudge needs tmux (brew install tmux)" >&2; exit 1; }
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --watch)
+    pane=${2:-${TMUX_PANE:-}}
+    [ -n "$pane" ] || { echo "not inside tmux; pass a pane, e.g. --watch %3" >&2; exit 1; }
+    watch "$pane"
+    exit 0 ;;
+esac
+
+if [ -z "${TMUX:-}" ]; then
+  # Not in tmux yet: start a session that runs this script again inside it.
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  exec tmux new-session -s "claude-$$" "$self" "$@"
+fi
+
+# Inside tmux: start the watcher for this pane, then become Claude Code.
+# exec keeps our PID, so the watcher stops when Claude Code exits.
+watch "$TMUX_PANE" $$ </dev/null >/dev/null 2>&1 &
+exec "$CLAUDE_BIN" "$@"

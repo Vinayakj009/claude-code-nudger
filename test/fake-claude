@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Stand-in for `claude` in tests. Records what it is sent in $FAKE_LOG.
+log=${FAKE_LOG:?}
+
+if [ "${1:-}" = "-p" ]; then             # headless call from the StopFailure hook
+  echo "headless: $*" >>"$log"
+  exit 0
+fi
+
+# Interactive: show the retry banner twice; any typed line "recovers" it.
+echo "fake claude started"
+for i in 1 2; do
+  echo "No response from API · Retrying in 9m · check your network"
+  read -r line
+  clear                                  # the real banner is transient too
+  echo "got: $line" | tee -a "$log"
+done
+echo "all good" | tee -a "$log"
+sleep 60
