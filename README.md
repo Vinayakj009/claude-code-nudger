@@ -20,6 +20,8 @@ So Claude Code resumes within about 5 minutes of the API coming back, whether or
 
 ## Install
 
+**Easiest: as a Claude Code skill.** [`skill/SKILL.md`](skill/SKILL.md) walks your own Claude Code through checking that it fits your setup, auditing the scripts, running the tests, and installing it, with your OK before it changes anything. Build the zip with `bash skill/build.sh`. Or install by hand:
+
 Needs macOS or Linux, `tmux`, `jq`, and the Claude Code CLI (`claude`) on your PATH.
 
 ```bash
